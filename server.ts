@@ -14,6 +14,10 @@ const PORT = 3000;
 app.use(express.json());
 
 const DB_PATH = path.join(process.cwd(), "news-db.json");
+const ARTICLE_IMAGES_DIR = path.join(process.cwd(), "public", "article-images");
+fs.mkdirSync(ARTICLE_IMAGES_DIR, { recursive: true });
+app.use("/article-images", express.static(ARTICLE_IMAGES_DIR));
+
 const INTERVAL_HOURS = 4;
 const FOUR_HOURS_MS = INTERVAL_HOURS * 60 * 60 * 1000;
 
@@ -36,6 +40,7 @@ interface Article {
   author: string;
   source: string;
   sourceUrl?: string;
+  imageUrl?: string;
   readingTime: string;
   tags: string[];
 }
@@ -212,31 +217,45 @@ function loadDatabase(): DatabaseSchema {
     modified = true;
   }
 
-  // Ensure every article has a clear source field
+  // Ensure every article has a clear source field and non-seed articles have their own unique human-free image
   const seedMap = new Map(SEED_ARTICLES.map((s) => [s.id, s]));
+  const protectedSeedIds = new Set(["art-1796366275831", ...SEED_ARTICLES.map((s) => s.id)]);
+
   for (let i = 0; i < articles.length; i++) {
-    const art = articles[i];
+    let art = articles[i];
     if (!art.source || art.source.trim() === "") {
       const seedMatch = seedMap.get(art.id);
       if (seedMatch) {
-        articles[i] = {
+        art = {
           ...art,
           source: seedMatch.source,
           sourceUrl: art.sourceUrl || seedMatch.sourceUrl,
         };
       } else if (art.title.includes("جيمس ويب") || art.content.includes("ناسا")) {
-        articles[i] = {
+        art = {
           ...art,
           source: "وكالة الفضاء الأمريكية (NASA) والمرصد الأوروبي الجنوبي (ESO)",
           sourceUrl: "https://science.nasa.gov/mission/webb/",
         };
       } else {
-        articles[i] = {
+        art = {
           ...art,
           source: `أرشيف إعلم العلمي · قسم ${art.category}`,
         };
       }
+      articles[i] = art;
       modified = true;
+    }
+
+    if (!protectedSeedIds.has(art.id)) {
+      const expectedFile = art.imageUrl
+        ? path.join(process.cwd(), "public", art.imageUrl.replace(/^\//, ""))
+        : "";
+      if (!art.imageUrl || !expectedFile || !fs.existsSync(expectedFile)) {
+        const assignedUrl = ensureDeterministicArticleSvg(art);
+        articles[i] = { ...art, imageUrl: assignedUrl };
+        modified = true;
+      }
     }
   }
 
@@ -686,7 +705,296 @@ ${groundedSourceTitle ? `المصدر المرجعي الأساسي: ${groundedS
       : ["أخبار_علمية", "ابتكار", "مستقبل"],
   };
 
+  newArticle.imageUrl = await generateUniqueArticleImage(newArticle, ai);
+
   return newArticle;
+}
+
+function hashStringSeed(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function createSeededRng(seed: number) {
+  let state = seed || 123456789;
+  return () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+function sanitizeAndValidateEditorialSvg(raw: string): string | null {
+  const match = raw.match(/<svg[\s\S]*?<\/svg>/i);
+  if (!match) return null;
+  let svg = match[0].trim();
+
+  // Security & embedding guard
+  if (/<script|on[a-z]+\s*=|<foreignObject|javascript:|<image\b|https?:\/\//i.test(svg)) {
+    return null;
+  }
+
+  // Strict human-free check across ids, comments, aria-labels, and titles
+  if (
+    /\b(human|person|people|man|woman|boy|girl|child|face|eye|eyes|hand|hands|finger|fingers|arm|leg|body|head|portrait|silhouette|astronaut|scientist|farmer|doctor|researcher|character|avatar|stickman)\b/i.test(
+      svg
+    ) ||
+    /شخص|بشر|إنسان|وجه|عيون|يدين|جسد|رجل|امرأة/.test(svg)
+  ) {
+    return null;
+  }
+
+  const shapeCount = (svg.match(/<(path|circle|rect|polygon|ellipse|line|polyline)\b/gi) || []).length;
+  if (shapeCount < 5) {
+    return null;
+  }
+
+  // Normalize root attributes for responsive 4:3 / 16:9 editorial containers
+  svg = svg.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
+    let cleaned = attrs
+      .replace(/\s(width|height|preserveAspectRatio)=["'][^"']*["']/gi, "")
+      .trim();
+    if (!/xmlns=/.test(cleaned)) {
+      cleaned += ' xmlns="http://www.w3.org/2000/svg"';
+    }
+    if (!/viewBox=/i.test(cleaned)) {
+      cleaned += ' viewBox="0 0 800 600"';
+    }
+    return `<svg ${cleaned} preserveAspectRatio="xMidYMid slice">`;
+  });
+
+  return svg;
+}
+
+function buildDeterministicEditorialSvg(
+  article: Pick<Article, "id" | "title" | "summary" | "category">
+): string {
+  const seed = hashStringSeed(`${article.id}:${article.title}:${article.category}`);
+  const rng = createSeededRng(seed);
+
+  const palettes: Record<
+    string,
+    { bg1: string; bg2: string; primary: string; secondary: string; accent: string; ink: string }
+  > = {
+    "تكنولوجيا زراعية وهيدروبونيك": {
+      bg1: "#EFF3EC",
+      bg2: "#DCE6D6",
+      primary: "#2D5A43",
+      secondary: "#5B8E6D",
+      accent: "#C89B54",
+      ink: "#1E3A2B",
+    },
+    "علوم وفضاء": {
+      bg1: "#141D29",
+      bg2: "#223449",
+      primary: "#D9A84E",
+      secondary: "#5A8BB0",
+      accent: "#F3E5C2",
+      ink: "#0E1621",
+    },
+    "تكنولوجيا": {
+      bg1: "#1B1E23",
+      bg2: "#2A3038",
+      primary: "#C99A49",
+      secondary: "#4D8A70",
+      accent: "#E8D5B5",
+      ink: "#121519",
+    },
+    "صحة وطب": {
+      bg1: "#F4EFE6",
+      bg2: "#E4DDD0",
+      primary: "#2D5A43",
+      secondary: "#A66A43",
+      accent: "#5A8B7B",
+      ink: "#263830",
+    },
+    "بيئة ومناخ": {
+      bg1: "#EBF0EC",
+      bg2: "#CBD8CE",
+      primary: "#2B5342",
+      secondary: "#6C8E7A",
+      accent: "#C98D4F",
+      ink: "#1F352B",
+    },
+    "ثقافة رقمية": {
+      bg1: "#F3ECE0",
+      bg2: "#E3D6C1",
+      primary: "#7D4E2D",
+      secondary: "#2D5A43",
+      accent: "#C4974D",
+      ink: "#2E251D",
+    },
+  };
+
+  const p = palettes[article.category] || palettes["تكنولوجيا"];
+  const gradId = `bg-${seed}`;
+  const orbGradId = `orb-${seed}`;
+  const cx = Math.round(240 + rng() * 320);
+  const cy = Math.round(160 + rng() * 240);
+
+  let motif = "";
+
+  if (article.category === "تكنولوجيا زراعية وهيدروبونيك") {
+    const towerCount = 3 + Math.floor(rng() * 3);
+    const spacing = Math.round(520 / towerCount);
+    const startX = Math.round((800 - (towerCount - 1) * spacing) / 2);
+    motif += `<line x1="60" y1="90" x2="740" y2="90" stroke="${p.primary}" stroke-width="3" opacity="0.35"/>`;
+    motif += `<line x1="60" y1="530" x2="740" y2="530" stroke="${p.primary}" stroke-width="4" opacity="0.45"/>`;
+    for (let t = 0; t < towerCount; t++) {
+      const tx = startX + t * spacing;
+      motif += `<rect x="${tx - 18}" y="90" width="36" height="440" rx="10" fill="#FFFFFF" fill-opacity="0.82" stroke="${p.primary}" stroke-width="2"/>`;
+      motif += `<line x1="${tx}" y1="90" x2="${tx}" y2="530" stroke="${p.accent}" stroke-width="2" stroke-dasharray="6 8" opacity="0.7"/>`;
+      const levels = 5 + Math.floor(rng() * 3);
+      for (let l = 0; l < levels; l++) {
+        const ly = 135 + l * 62 + Math.round((rng() - 0.5) * 10);
+        const rx = 24 + Math.round(rng() * 14);
+        motif += `<ellipse cx="${tx - 24}" cy="${ly}" rx="${rx}" ry="${Math.round(rx * 0.58)}" transform="rotate(-24 ${tx - 24} ${ly})" fill="${p.primary}" opacity="0.85"/>`;
+        motif += `<ellipse cx="${tx + 24}" cy="${ly + 8}" rx="${rx}" ry="${Math.round(rx * 0.58)}" transform="rotate(24 ${tx + 24} ${ly + 8})" fill="${p.secondary}" opacity="0.85"/>`;
+      }
+    }
+  } else if (article.category === "علوم وفضاء") {
+    for (let s = 0; s < 36; s++) {
+      const sx = Math.round(rng() * 800);
+      const sy = Math.round(rng() * 600);
+      const sr = (0.8 + rng() * 2.2).toFixed(1);
+      motif += `<circle cx="${sx}" cy="${sy}" r="${sr}" fill="${p.accent}" opacity="${(0.35 + rng() * 0.6).toFixed(2)}"/>`;
+    }
+    const radius = 95 + Math.round(rng() * 45);
+    motif += `<ellipse cx="${cx}" cy="${cy}" rx="${radius * 1.9}" ry="${Math.round(radius * 0.55)}" transform="rotate(${Math.round(-25 + rng() * 50)} ${cx} ${cy})" fill="none" stroke="${p.accent}" stroke-width="1.5" stroke-dasharray="8 6" opacity="0.55"/>`;
+    motif += `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="url(#${orbGradId})"/>`;
+    motif += `<circle cx="${cx}" cy="${cy}" r="${radius + 26}" fill="none" stroke="${p.secondary}" stroke-width="1.2" opacity="0.4"/>`;
+    // Uncrewed geometric probe / hex mirror
+    const px = cx > 400 ? 180 : 620;
+    const py = 190 + Math.round(rng() * 180);
+    motif += `<polygon points="${px},${py - 28} ${px + 24},${py - 14} ${px + 24},${py + 14} ${px},${py + 28} ${px - 24},${py + 14} ${px - 24},${py - 14}" fill="${p.primary}" stroke="${p.accent}" stroke-width="2"/>`;
+    motif += `<rect x="${px - 85}" y="${py - 8}" width="52" height="16" fill="${p.secondary}" stroke="${p.accent}" stroke-width="1.2"/>`;
+    motif += `<rect x="${px + 33}" y="${py - 8}" width="52" height="16" fill="${p.secondary}" stroke="${p.accent}" stroke-width="1.2"/>`;
+  } else if (article.category === "تكنولوجيا") {
+    for (let g = 80; g <= 720; g += 80) {
+      motif += `<line x1="${g}" y1="40" x2="${g}" y2="560" stroke="${p.accent}" stroke-width="0.6" opacity="0.14"/>`;
+    }
+    const rings = 4 + Math.floor(rng() * 3);
+    for (let r = 0; r < rings; r++) {
+      const rad = 55 + r * 38;
+      motif += `<circle cx="400" cy="300" r="${rad}" fill="none" stroke="${r % 2 === 0 ? p.primary : p.secondary}" stroke-width="${2.5 - r * 0.25}" stroke-dasharray="${r % 2 === 0 ? "18 10" : "none"}" opacity="0.82"/>`;
+    }
+    for (let k = 0; k < 8; k++) {
+      const angle = (k * Math.PI) / 4 + rng() * 0.2;
+      const nx = Math.round(400 + Math.cos(angle) * 210);
+      const ny = Math.round(300 + Math.sin(angle) * 165);
+      motif += `<line x1="400" y1="300" x2="${nx}" y2="${ny}" stroke="${p.primary}" stroke-width="1.5" opacity="0.45"/>`;
+      motif += `<rect x="${nx - 10}" y="${ny - 10}" width="20" height="20" rx="4" fill="${p.secondary}" stroke="${p.accent}" stroke-width="1.5"/>`;
+    }
+    motif += `<circle cx="400" cy="300" r="32" fill="${p.primary}" opacity="0.9"/>`;
+  } else if (article.category === "صحة وطب") {
+    const steps = 11;
+    for (let i = 0; i < steps; i++) {
+      const y = 90 + i * 42;
+      const offset = Math.sin(i * 0.65 + rng() * 1.5) * 95;
+      const x1 = Math.round(400 + offset);
+      const x2 = Math.round(400 - offset);
+      motif += `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="${p.accent}" stroke-width="3" opacity="0.55"/>`;
+      motif += `<circle cx="${x1}" cy="${y}" r="11" fill="${p.primary}"/>`;
+      motif += `<circle cx="${x2}" cy="${y}" r="11" fill="${p.secondary}"/>`;
+    }
+    motif += `<rect x="105" y="130" width="90" height="220" rx="14" fill="none" stroke="${p.primary}" stroke-width="2" opacity="0.3"/>`;
+    motif += `<rect x="605" y="210" width="90" height="220" rx="14" fill="none" stroke="${p.secondary}" stroke-width="2" opacity="0.3"/>`;
+  } else if (article.category === "بيئة ومناخ") {
+    const ridge1Y = 310 + Math.round(rng() * 40);
+    const ridge2Y = 390 + Math.round(rng() * 40);
+    motif += `<circle cx="${160 + Math.round(rng() * 480)}" cy="145" r="56" fill="${p.accent}" opacity="0.8"/>`;
+    motif += `<path d="M0,${ridge1Y} Q220,${ridge1Y - 90} 420,${ridge1Y - 20} T800,${ridge1Y - 35} L800,600 L0,600 Z" fill="${p.secondary}" opacity="0.72"/>`;
+    motif += `<path d="M0,${ridge2Y} Q260,${ridge2Y - 60} 500,${ridge2Y + 10} T800,${ridge2Y - 40} L800,600 L0,600 Z" fill="${p.primary}" opacity="0.88"/>`;
+    // Automated meteorological mast
+    const mx = Math.round(240 + rng() * 320);
+    motif += `<line x1="${mx}" y1="210" x2="${mx}" y2="470" stroke="${p.ink}" stroke-width="4"/>`;
+    motif += `<polygon points="${mx - 36},310 ${mx + 36},290 ${mx + 36},335 ${mx - 36},355" fill="${p.ink}" stroke="${p.accent}" stroke-width="2"/>`;
+    motif += `<circle cx="${mx}" cy="205" r="10" fill="${p.accent}"/>`;
+  } else {
+    // ثقافة رقمية: geometric astrolabe & archival manuscript geometry
+    motif += `<rect x="130" y="95" width="540" height="410" rx="16" fill="#FFFEFA" fill-opacity="0.72" stroke="${p.primary}" stroke-width="2"/>`;
+    for (let r = 45; r <= 165; r += 40) {
+      motif += `<circle cx="400" cy="300" r="${r}" fill="none" stroke="${r % 80 === 5 ? p.primary : p.secondary}" stroke-width="2" opacity="0.75"/>`;
+    }
+    const spokes = 6 + Math.floor(rng() * 4);
+    for (let s = 0; s < spokes; s++) {
+      const a = (s * Math.PI * 2) / spokes + rng() * 0.25;
+      motif += `<line x1="400" y1="300" x2="${Math.round(400 + Math.cos(a) * 165)}" y2="${Math.round(300 + Math.sin(a) * 165)}" stroke="${p.accent}" stroke-width="1.5" opacity="0.7"/>`;
+    }
+    motif += `<circle cx="400" cy="300" r="18" fill="${p.accent}"/>`;
+  }
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="${p.bg1}"/>
+      <stop offset="100%" stop-color="${p.bg2}"/>
+    </linearGradient>
+    <radialGradient id="${orbGradId}" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="${p.accent}"/>
+      <stop offset="65%" stop-color="${p.secondary}"/>
+      <stop offset="100%" stop-color="${p.ink}"/>
+    </radialGradient>
+  </defs>
+  <rect width="800" height="600" fill="url(#${gradId})"/>
+  <g opacity="0.95">${motif}</g>
+</svg>`;
+}
+
+function getSafeImageFilename(articleId: string): string {
+  return `${articleId.replace(/[^a-zA-Z0-9_-]/g, "_")}.svg`;
+}
+
+function ensureDeterministicArticleSvg(
+  article: Pick<Article, "id" | "title" | "summary" | "category">
+): string {
+  fs.mkdirSync(ARTICLE_IMAGES_DIR, { recursive: true });
+  const fileName = getSafeImageFilename(article.id);
+  const fullPath = path.join(ARTICLE_IMAGES_DIR, fileName);
+  const svg = buildDeterministicEditorialSvg(article);
+  fs.writeFileSync(fullPath, svg, "utf-8");
+  return `/article-images/${fileName}`;
+}
+
+async function generateUniqueArticleImage(
+  article: Pick<Article, "id" | "title" | "summary" | "category">,
+  ai: GoogleGenAI
+): Promise<string> {
+  fs.mkdirSync(ARTICLE_IMAGES_DIR, { recursive: true });
+  const fileName = getSafeImageFilename(article.id);
+  const fullPath = path.join(ARTICLE_IMAGES_DIR, fileName);
+
+  try {
+    const svgPrompt = `Create an original, museum-grade editorial scientific vector illustration in SVG format (viewBox="0 0 800 600") specifically illustrating this Arabic article:
+Title: "${article.title}"
+Category: "${article.category}"
+Summary: "${article.summary}"
+
+Visual & Safety Rules (MANDATORY):
+1. ZERO HUMANS: Do NOT include any humans, people, faces, eyes, hands, arms, bodies, silhouettes, astronauts, doctors, farmers, or human-like characters.
+2. Depict ONLY physical objects, scientific instruments, architecture, planetary bodies, botanical plants/hydroponics, molecules, or landscapes specific to the article topic.
+3. Warm archival editorial palette: background gradients from #F8F5EE/#F1ECE1 or deep cosmos #141D29/#223449, accents in forest sage #2D5A43, warm amber #C89B54, slate blue #5A8BB0, copper #8C5E3C.
+4. No <text> elements, no <script>, no external URLs, no <image>. Use rich layered <defs> gradients, <path>, <circle>, <ellipse>, <rect>, <polygon>, and <line> geometry.
+5. Output ONLY the raw <svg ...>...</svg> markup with no markdown fences or explanation.`;
+
+    const res = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: svgPrompt,
+    });
+
+    const validatedSvg = sanitizeAndValidateEditorialSvg(res.text ?? "");
+    if (validatedSvg) {
+      fs.writeFileSync(fullPath, validatedSvg, "utf-8");
+      return `/article-images/${fileName}`;
+    }
+  } catch (imgErr) {
+    console.warn("Editorial SVG generation fallback triggered:", imgErr);
+  }
+
+  return ensureDeterministicArticleSvg(article);
 }
 
 async function checkAndAutoGenerate() {
@@ -955,8 +1263,33 @@ app.post("/api/news/reset", (req, res) => {
 });
 
 if (process.env.NODE_ENV !== "production") {
+  process.env.DISABLE_HMR = "true";
+
+  const disableHmrClientWsPlugin = {
+    name: "disable-hmr-client-ws",
+    enforce: "post" as const,
+    transform(code: string, id: string) {
+      if (id.endsWith("/client/client.mjs") || id.endsWith("\\client\\client.mjs")) {
+        const startMarker = "const transport = normalizeModuleRunnerTransport(";
+        const endMarker = "let willUnload = false;";
+        const startIdx = code.indexOf(startMarker);
+        const endIdx = code.indexOf(endMarker, startIdx);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const noopTransport =
+            "const transport = normalizeModuleRunnerTransport({ connect() {}, disconnect() {}, send() {} });\n";
+          return {
+            code: code.slice(0, startIdx) + noopTransport + code.slice(endIdx),
+            map: null,
+          };
+        }
+      }
+      return null;
+    },
+  };
+
   createViteServer({
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    plugins: [disableHmrClientWsPlugin],
     appType: "spa",
   }).then((vite) => {
     app.use(vite.middlewares);

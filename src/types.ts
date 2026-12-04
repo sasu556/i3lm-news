@@ -16,6 +16,7 @@ export interface Article {
   author: string;
   source: string;
   sourceUrl?: string;
+  imageUrl?: string;
   readingTime: string;
   tags: string[];
 }

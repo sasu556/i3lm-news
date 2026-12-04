@@ -13,7 +13,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { Article } from "../types";
-import { getCategoryImage } from "../categoryVisuals";
+import { getArticleImage } from "../categoryVisuals";
 
 interface ArticleReaderModalProps {
   article: Article | null;
@@ -501,7 +501,7 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
             <div className="rounded-xl overflow-hidden border border-[#E4DDD0] dark:border-[#2F2D28] bg-[#F1ECE1] dark:bg-[#24221E] aspect-[16/9]">
               {!imgFailed ? (
                 <img
-                  src={getCategoryImage(article.category)}
+                  src={getArticleImage(article)}
                   alt={article.title}
                   referrerPolicy="no-referrer"
                   onError={() => setImgFailed(true)}

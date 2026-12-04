@@ -16,7 +16,7 @@ import {
   CheckCircle2,
 } from "lucide-react";
 import { Article, NewsResponse, NotificationSettings } from "./types";
-import { getCategoryImage } from "./categoryVisuals";
+import { getArticleImage } from "./categoryVisuals";
 import { ArticleReaderModal } from "./components/ArticleReaderModal";
 import { EmailSettingsModal } from "./components/EmailSettingsModal";
 import { PWAInstallButton } from "./components/PWAInstallButton";
@@ -583,7 +583,7 @@ export default function App() {
                     <div className="md:col-span-5 bg-[#F1ECE1] dark:bg-[#262420] min-h-[220px]">
                       {!failedImages[leadArticle.id] ? (
                         <img
-                          src={getCategoryImage(leadArticle.category)}
+                          src={getArticleImage(leadArticle)}
                           alt={leadArticle.title}
                           referrerPolicy="no-referrer"
                           onError={() =>
@@ -671,7 +671,7 @@ export default function App() {
                           <div className="aspect-[4/3] bg-[#F1ECE1] dark:bg-[#262420] overflow-hidden border-b border-[#E4DDD0] dark:border-[#2F2D28]">
                             {!failedImages[art.id] ? (
                               <img
-                                src={getCategoryImage(art.category)}
+                                src={getArticleImage(art)}
                                 alt={art.title}
                                 referrerPolicy="no-referrer"
                                 onError={() =>
