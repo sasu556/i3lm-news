@@ -17,10 +17,22 @@ import {
 } from "lucide-react";
 import { Article, NewsResponse, NotificationSettings } from "./types";
 import { getArticleImage } from "./categoryVisuals";
+import { STATIC_FALLBACK_ARTICLES } from "./fallbackArticles";
 import { ArticleReaderModal } from "./components/ArticleReaderModal";
 import { EmailSettingsModal } from "./components/EmailSettingsModal";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
+
+const buildApiUrl = (endpoint: string) => {
+  const base = import.meta.env.BASE_URL || "/";
+  const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+  return `${normalizedBase}${endpoint.replace(/^\/+/, "")}`;
+};
+
+const isStaticHostingHost = () => {
+  if (typeof window === "undefined") return false;
+  return window.location.hostname.endsWith(".github.io");
+};
 
 const CATEGORIES = [
   "الكل",
@@ -51,6 +63,7 @@ export default function App() {
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [isStaticMode, setIsStaticMode] = useState<boolean>(false);
   const [selectedGenCategory, setSelectedGenCategory] = useState<string>("تلقائي");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [autoPublishedNotice, setAutoPublishedNotice] = useState<Article | null>(null);
@@ -103,13 +116,37 @@ export default function App() {
     localStorage.setItem("news_bookmarks", JSON.stringify(bookmarkedIds));
   }, [bookmarkedIds]);
 
+  const activateStaticFallback = useCallback(() => {
+    setIsStaticMode(true);
+    setErrorMsg(null);
+    knownArticleIdsRef.current = new Set(STATIC_FALLBACK_ARTICLES.map((a) => a.id));
+    hasLoadedOnceRef.current = true;
+    zeroRefreshTriggeredRef.current = false;
+    setArticles(STATIC_FALLBACK_ARTICLES);
+    setNotificationSettings(null);
+  }, []);
+
   const fetchNews = useCallback(async (silent = false) => {
     if (!silent) setIsLoading(true);
     if (!silent) setErrorMsg(null);
 
+    if (isStaticHostingHost()) {
+      activateStaticFallback();
+      if (!silent) setIsLoading(false);
+      return;
+    }
+
     try {
-      const res = await fetch("/api/news");
-      if (!res.ok) throw new Error("تعذر الاتصال بخادم الأخبار.");
+      const res = await fetch(buildApiUrl("api/news"));
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok || !contentType.includes("application/json")) {
+        if (!hasLoadedOnceRef.current) {
+          activateStaticFallback();
+          return;
+        }
+        throw new Error("تعذر الاتصال بخادم الأخبار.");
+      }
+
       const data: NewsResponse = await res.json();
 
       if (hasLoadedOnceRef.current) {
@@ -124,6 +161,7 @@ export default function App() {
       knownArticleIdsRef.current = new Set(data.articles.map((a) => a.id));
       hasLoadedOnceRef.current = true;
       zeroRefreshTriggeredRef.current = false;
+      setIsStaticMode(false);
 
       setArticles(data.articles);
       setNextGenTime(data.nextGenerationTime);
@@ -131,13 +169,15 @@ export default function App() {
       setIntervalHours(data.intervalHours || 4);
       setNotificationSettings(data.notificationSettings || null);
     } catch (err: any) {
-      if (!silent) {
+      if (!hasLoadedOnceRef.current) {
+        activateStaticFallback();
+      } else if (!silent) {
         setErrorMsg(err?.message || "حدث خطأ أثناء جلب المقالات.");
       }
     } finally {
       if (!silent) setIsLoading(false);
     }
-  }, []);
+  }, [activateStaticFallback]);
 
   // Initial load + 1-second local clock + 30-second background silent polling
   useEffect(() => {
@@ -148,17 +188,20 @@ export default function App() {
     }, 1000);
 
     const backgroundPoll = setInterval(() => {
-      fetchNews(true);
+      if (!isStaticMode && !isStaticHostingHost()) {
+        fetchNews(true);
+      }
     }, 30000);
 
     return () => {
       clearInterval(clockTimer);
       clearInterval(backgroundPoll);
     };
-  }, [fetchNews]);
+  }, [fetchNews, isStaticMode]);
 
   // Trigger silent sync automatically when the 4-hour countdown reaches 00:00:00
   useEffect(() => {
+    if (isStaticMode) return;
     const remaining = nextGenTime - currentTime;
     if (hasLoadedOnceRef.current && remaining <= 0 && !zeroRefreshTriggeredRef.current && !isGenerating) {
       zeroRefreshTriggeredRef.current = true;
@@ -167,20 +210,29 @@ export default function App() {
       }, 2500);
       return () => clearTimeout(timer);
     }
-  }, [nextGenTime, currentTime, isGenerating, fetchNews]);
+  }, [nextGenTime, currentTime, isGenerating, isStaticMode, fetchNews]);
 
   const handleForceGenerate = async (categoryOverride?: string) => {
     if (isGenerating) return;
+    if (isStaticMode) {
+      setErrorMsg("التوليد التلقائي بالذكاء الاصطناعي يتطلب تشغيل خادم التطبيق الكامل، وتُعرض هنا المقالات الأساسية جاهزة للقراءة.");
+      return;
+    }
     setIsGenerating(true);
     setErrorMsg(null);
 
     try {
       const categoryToUse = categoryOverride ?? selectedGenCategory;
-      const res = await fetch("/api/news/generate", {
+      const res = await fetch(buildApiUrl("api/news/generate"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ category: categoryToUse }),
       });
+
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error("خادم التوليد غير متاح في الاستضافة الثابتة.");
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -204,10 +256,15 @@ export default function App() {
 
   const handleResetDB = async () => {
     setShowResetConfirm(false);
+    if (isStaticMode) {
+      activateStaticFallback();
+      return;
+    }
     setIsLoading(true);
     try {
-      const res = await fetch("/api/news/reset", { method: "POST" });
-      if (res.ok) {
+      const res = await fetch(buildApiUrl("api/news/reset"), { method: "POST" });
+      const contentType = res.headers.get("content-type") || "";
+      if (res.ok && contentType.includes("application/json")) {
         const data = await res.json();
         knownArticleIdsRef.current = new Set(data.articles.map((a: Article) => a.id));
         setArticles(data.articles);
@@ -237,7 +294,7 @@ export default function App() {
   const triggerShare = (article: Article, e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
-    const url = `${window.location.origin}/#article-${article.id}`;
+    const url = `${window.location.origin}${window.location.pathname}#article-${article.id}`;
     navigator.clipboard.writeText(`${article.title} — ${url}`);
     setCopiedId(article.id);
     setTimeout(() => setCopiedId(null), 2200);
@@ -536,6 +593,22 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Primary Reading Column (8 cols) */}
           <section className="lg:col-span-8 space-y-6">
+            {errorMsg && articles.length > 0 && (
+              <div className="p-4 rounded-xl bg-[#FAF2E4] dark:bg-[#2B2419] border border-[#E8D5B5] dark:border-[#4A3B23] flex items-center justify-between gap-3 text-xs text-[#7A4E12] dark:text-[#E2BC84]">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setErrorMsg(null)}
+                  className="px-2.5 py-1 rounded-md hover:underline cursor-pointer shrink-0"
+                >
+                  إغلاق
+                </button>
+              </div>
+            )}
+
             {isLoading ? (
               <div className="p-16 rounded-xl bg-[#FFFEFA] dark:bg-[#201F1C] border border-[#E4DDD0] dark:border-[#2F2D28] text-center space-y-3">
                 <RefreshCw className="w-6 h-6 text-[#2D5A43] dark:text-[#6FA88A] animate-spin mx-auto" />
@@ -543,7 +616,7 @@ export default function App() {
                   جارٍ تحميل الأرشيف التحريري وتحديث جدول النشر...
                 </p>
               </div>
-            ) : errorMsg ? (
+            ) : errorMsg && articles.length === 0 ? (
               <div className="p-8 rounded-xl bg-[#FBECEC] dark:bg-[#2B1F1F] border border-[#E8C5C5] dark:border-[#4D2E2E] text-center space-y-3">
                 <AlertCircle className="w-7 h-7 text-[#8A2626] dark:text-[#E59D9D] mx-auto" />
                 <h2 className="font-display text-lg font-bold text-[#6E1E1E] dark:text-[#F0B5B5]">

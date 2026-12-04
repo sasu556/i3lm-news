@@ -113,7 +113,7 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
   if (!article) return null;
 
   const handleShare = () => {
-    const url = `${window.location.origin}/#article-${article.id}`;
+    const url = `${window.location.origin}${window.location.pathname}#article-${article.id}`;
     navigator.clipboard.writeText(`${article.title} — ${url}`);
     setCopied(true);
     setTimeout(() => setCopied(false), 2200);
@@ -148,7 +148,9 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
     abortControllerRef.current = controller;
 
     try {
-      const res = await fetch("/api/news/tts", {
+      const base = import.meta.env.BASE_URL || "/";
+      const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+      const res = await fetch(`${normalizedBase}api/news/tts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -157,6 +159,11 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
         }),
         signal: controller.signal,
       });
+
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error("القراءة الصوتية السحابية تتطلب تشغيل خادم التطبيق الكامل.");
+      }
 
       const data = await res.json();
       if (!res.ok) {

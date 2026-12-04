@@ -48,11 +48,17 @@ export const EmailSettingsModal: React.FC<EmailSettingsModalProps> = ({
     setSaving(true);
     setFeedback(null);
     try {
-      const res = await fetch("/api/notifications/settings", {
+      const base = import.meta.env.BASE_URL || "/";
+      const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+      const res = await fetch(`${normalizedBase}api/notifications/settings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, enabled }),
       });
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error("خدمة إشعارات البريد تتطلب تشغيل خادم التطبيق الكامل.");
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "تعذر حفظ إعدادات البريد الإلكتروني.");
@@ -78,11 +84,17 @@ export const EmailSettingsModal: React.FC<EmailSettingsModalProps> = ({
     setTesting(true);
     setFeedback(null);
     try {
-      const res = await fetch("/api/notifications/test", {
+      const base = import.meta.env.BASE_URL || "/";
+      const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+      const res = await fetch(`${normalizedBase}api/notifications/test`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email }),
       });
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error("خدمة إشعارات البريد تتطلب تشغيل خادم التطبيق الكامل.");
+      }
       const data = await res.json();
       if (data.notificationSettings) {
         onUpdated(data.notificationSettings);

@@ -30,6 +30,12 @@ export function getCategoryImage(category: string): string {
 
 export function getArticleImage(article: Pick<Article, "id" | "category" | "imageUrl">): string {
   if (article.imageUrl && article.imageUrl.trim() !== "") {
+    if (article.imageUrl.startsWith("/")) {
+      const base = import.meta.env.BASE_URL || "/";
+      return base.endsWith("/")
+        ? `${base}${article.imageUrl.slice(1)}`
+        : `${base}/${article.imageUrl.slice(1)}`;
+    }
     return article.imageUrl;
   }
   if (ARTICLE_SEED_IMAGES[article.id]) {
