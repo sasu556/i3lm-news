@@ -13,6 +13,8 @@ export const ARTICLE_SEED_IMAGES: Record<string, string> = {
   "seed-2": europaProbeImg,
   "seed-3": geneticHelixImg,
   "seed-hydro-1": hydroponicTowersImg,
+  "seed-env-1": environmentImg,
+  "seed-cult-1": digitalArchiveImg,
 };
 
 export const CATEGORY_IMAGES: Record<string, string> = {

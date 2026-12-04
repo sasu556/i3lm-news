@@ -1138,8 +1138,8 @@ async function checkAndAutoGenerate() {
 setTimeout(checkAndAutoGenerate, 5000);
 setInterval(checkAndAutoGenerate, 60 * 1000);
 
-app.get("/api/news", async (req, res) => {
-  await checkAndAutoGenerate();
+app.get("/api/news", (req, res) => {
+  void checkAndAutoGenerate();
 
   const db = loadDatabase();
   const sortedArticles = [...db.articles].sort((a, b) => b.date - a.date);

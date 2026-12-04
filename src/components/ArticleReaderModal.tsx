@@ -63,12 +63,17 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
   const objectUrlRef = useRef<string | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const usingSpeechFallbackRef = useRef<boolean>(false);
 
   const cleanupAudio = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
+    if (usingSpeechFallbackRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    usingSpeechFallbackRef.current = false;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.src = "";
@@ -119,9 +124,57 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
     setTimeout(() => setCopied(false), 2200);
   };
 
+  const startBrowserSpeechFallback = () => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      throw new Error("القراءة الصوتية غير مدعومة في هذا المتصفح.");
+    }
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utterance = new SpeechSynthesisUtterance(
+      `${article.title}. ${article.summary}. ${article.content}`
+    );
+    utterance.lang = "ar-SA";
+    utterance.rate = playbackRate;
+    const voices = synth.getVoices();
+    const arVoice = voices.find((v) => v.lang.toLowerCase().startsWith("ar"));
+    if (arVoice) {
+      utterance.voice = arVoice;
+    }
+    utterance.onend = () => {
+      usingSpeechFallbackRef.current = false;
+      setIsPlaying(false);
+      setHasAudioLoaded(false);
+    };
+    utterance.onerror = () => {
+      usingSpeechFallbackRef.current = false;
+      setIsPlaying(false);
+      setHasAudioLoaded(false);
+      setTtsError("تعذر تشغيل القراءة الصوتية عبر المتصفح.");
+    };
+    usingSpeechFallbackRef.current = true;
+    loadedKeyRef.current = `${article.id}:browser`;
+    setHasAudioLoaded(true);
+    setIsPlaying(true);
+    synth.speak(utterance);
+  };
+
   const handlePlayOrPause = async () => {
     if (ttsLoading) return;
     const desiredKey = `${article.id}:${selectedVoice}`;
+
+    if (usingSpeechFallbackRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
+      const synth = window.speechSynthesis;
+      if (synth.paused) {
+        synth.resume();
+        setIsPlaying(true);
+      } else if (synth.speaking) {
+        synth.pause();
+        setIsPlaying(false);
+      } else {
+        startBrowserSpeechFallback();
+      }
+      return;
+    }
 
     // Toggle play/pause if audio for this article+voice is already loaded
     if (audioRef.current && loadedKeyRef.current === desiredKey) {
@@ -141,6 +194,17 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
 
     // Load fresh TTS WAV audio from backend
     cleanupAudio();
+    const isGithubHost =
+      typeof window !== "undefined" && window.location.hostname.endsWith(".github.io");
+    if (isGithubHost) {
+      try {
+        startBrowserSpeechFallback();
+      } catch (err: any) {
+        setTtsError(err?.message || "تعذر تشغيل القراءة الصوتية.");
+      }
+      return;
+    }
+
     setTtsLoading(true);
     setTtsError(null);
 
@@ -148,9 +212,7 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
     abortControllerRef.current = controller;
 
     try {
-      const base = import.meta.env.BASE_URL || "/";
-      const normalizedBase = base.endsWith("/") ? base : `${base}/`;
-      const res = await fetch(`${normalizedBase}api/news/tts`, {
+      const res = await fetch("/api/news/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -161,8 +223,9 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
       });
 
       const contentType = res.headers.get("content-type") || "";
-      if (!contentType.includes("application/json")) {
-        throw new Error("القراءة الصوتية السحابية تتطلب تشغيل خادم التطبيق الكامل.");
+      if (res.status === 404 || res.status === 405 || !contentType.includes("application/json")) {
+        startBrowserSpeechFallback();
+        return;
       }
 
       const data = await res.json();
@@ -211,6 +274,11 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
   };
 
   const handleStopAudio = () => {
+    if (usingSpeechFallbackRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      usingSpeechFallbackRef.current = false;
+      setHasAudioLoaded(false);
+    }
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
@@ -477,7 +545,7 @@ export const ArticleReaderModal: React.FC<ArticleReaderModalProps> = ({
                   </button>
                 )}
 
-                {hasAudioLoaded && (
+                {hasAudioLoaded && durationSec > 0 && (
                   <div className="flex-1 min-w-[160px] flex items-center gap-2.5" dir="ltr">
                     <span className="text-[11px] font-mono tabular-nums text-[#5C564E] dark:text-[#A49C8F]">
                       {formatAudioTime(currentTimeSec)}
