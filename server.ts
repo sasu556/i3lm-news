@@ -582,6 +582,32 @@ const ttsAi = new GoogleGenAI({
 const ttsCache = new Map<string, string>();
 const ALLOWED_TTS_VOICES = ["Kore", "Puck", "Charon", "Fenrir", "Zephyr"] as const;
 
+let groundingCooldownUntil = 0;
+let quotaCooldownUntil = 0;
+const QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const status = (err as any)?.status ?? (err as any)?.statusCode;
+  if (status === 429) return true;
+  const msg = String((err as any)?.message || err || "");
+  return /429|RESOURCE_EXHAUSTED|exceeded your current quota|rate limit/i.test(msg);
+}
+
+function summarizeError(err: unknown): string {
+  const raw = String((err as any)?.message || err || "Unknown error");
+  return raw.length > 220 ? `${raw.slice(0, 220)}...` : raw;
+}
+
+class GeminiQuotaError extends Error {
+  statusCode = 429;
+  constructor(message?: string) {
+    super(
+      message ||
+        "تم تجاوز الحصة المتاحة حالياً لمفتاح Gemini API (429). يرجى الانتظار قليلاً ثم المحاولة مرة أخرى، أو اختيار مفتاح مفعل للفوترة عبر Settings > Secrets."
+    );
+  }
+}
+
 async function generateNewArticle(preferredCategory?: string): Promise<Article> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
@@ -605,35 +631,44 @@ async function generateNewArticle(preferredCategory?: string): Promise<Article> 
 
   const recentTitles = db.articles.slice(0, 6).map((a) => a.title).join(" | ");
 
-  // Step 1: Ground with Google Search to retrieve real recent scientific/tech news & verified sources
+  // Step 1: Ground with Google Search when not in cooldown
   let groundedSummary = "";
   let groundedSourceTitle = "";
   let groundedSourceUrl: string | undefined;
+  let hitRateLimit = false;
 
-  try {
-    const researchPrompt = `ابحث عن خبر علمي أو تقني حديث ومهم يندرج تحت تصنيف "${targetCategory}".
+  if (Date.now() >= groundingCooldownUntil) {
+    try {
+      const researchPrompt = `ابحث عن خبر علمي أو تقني حديث ومهم يندرج تحت تصنيف "${targetCategory}".
 تجنب هذه المواضيع المنشورة سابقاً: (${recentTitles}).
 لخص الحقائق الأساسية والأرقام واسم الجهة أو الدراسة العلمية المنشورة فيها بدقة.`;
 
-    const searchRes = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: researchPrompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
+      const searchRes = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: researchPrompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      });
 
-    groundedSummary = (searchRes.text ?? "").trim();
-    const chunks = searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks;
-    if (Array.isArray(chunks)) {
-      const firstWeb = chunks.find((c: any) => c?.web?.uri && c?.web?.title)?.web;
-      if (firstWeb) {
-        groundedSourceTitle = firstWeb.title || "";
-        groundedSourceUrl = firstWeb.uri || undefined;
+      groundedSummary = (searchRes.text ?? "").trim();
+      const chunks = searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks;
+      if (Array.isArray(chunks)) {
+        const firstWeb = chunks.find((c: any) => c?.web?.uri && c?.web?.title)?.web;
+        if (firstWeb) {
+          groundedSourceTitle = firstWeb.title || "";
+          groundedSourceUrl = firstWeb.uri || undefined;
+        }
+      }
+    } catch (searchErr) {
+      if (isQuotaOrRateLimitError(searchErr)) {
+        hitRateLimit = true;
+        groundingCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+        console.log("Google Search grounding quota reached; proceeding with editorial synthesis for 15m.");
+      } else {
+        console.log("Google Search grounding skipped:", summarizeError(searchErr));
       }
     }
-  } catch (searchErr) {
-    console.warn("Google Search grounding unavailable, proceeding with editorial synthesis:", searchErr);
   }
 
   // Step 2: Compose structured Arabic editorial article with source citation
@@ -645,47 +680,78 @@ ${groundedSourceTitle ? `المصدر المرجعي الأساسي: ${groundedS
 إذا كان التصنيف "تكنولوجيا زراعية وهيدروبونيك"، ركز على ابتكارات الزراعة المائية، الهيدروبونيك، الأيروبونيك، المزارع العمودية المغلقة، أنظمة الاستشعار الحيوية للمحاليل المغذية، أو الإضاءة الزراعية الذكية.
 اكتب محتوى غنياً وموثوق الأسلوب في 3 إلى 4 فقرات مفصولة بسطرين فارغين (\\n\\n)، يتضمن تصريحاً علمياً موثقاً وبيانات كمية دقيقة، مع 3 وسوم مناسبة بدون علامة #، وحدد اسم المصدر العلمي أو المؤسسة الإخبارية بدقة في حقل "source".`;
 
-  const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
-    contents: prompt,
-    config: {
-      systemInstruction:
-        "أرجع كائن JSON صالحاً باللغة العربية الفصحى المتقنة فقط دون أي نص إضافي خارج JSON.",
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: {
-            type: Type.STRING,
-            description: "عنوان صحفي جذاب ورصين باللغة العربية.",
-          },
-          category: {
-            type: Type.STRING,
-            enum: [...CATEGORIES],
-            description: "تصنيف المقال الدقيق من القائمة المعتمدة.",
-          },
-          summary: {
-            type: Type.STRING,
-            description: "ملخص موجز في جملتين يبرز جوهر الخبر.",
-          },
-          content: {
-            type: Type.STRING,
-            description: "نص المقال الكامل في 3 إلى 4 فقرات مفصولة بـ \\n\\n.",
-          },
-          source: {
-            type: Type.STRING,
-            description: "اسم المصدر الرئيسي للخبر أو الجهة العلمية/المؤسسة الناشرة.",
-          },
-          tags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: "ثلاث كلمات مفتاحية باللغة العربية.",
-          },
+  const requestConfig = {
+    systemInstruction:
+      "أرجع كائن JSON صالحاً باللغة العربية الفصحى المتقنة فقط دون أي نص إضافي خارج JSON.",
+    responseMimeType: "application/json",
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "عنوان صحفي جذاب ورصين باللغة العربية.",
         },
-        required: ["title", "category", "summary", "content", "source", "tags"],
+        category: {
+          type: Type.STRING,
+          enum: [...CATEGORIES],
+          description: "تصنيف المقال الدقيق من القائمة المعتمدة.",
+        },
+        summary: {
+          type: Type.STRING,
+          description: "ملخص موجز في جملتين يبرز جوهر الخبر.",
+        },
+        content: {
+          type: Type.STRING,
+          description: "نص المقال الكامل في 3 إلى 4 فقرات مفصولة بـ \\n\\n.",
+        },
+        source: {
+          type: Type.STRING,
+          description: "اسم المصدر الرئيسي للخبر أو الجهة العلمية/المؤسسة الناشرة.",
+        },
+        tags: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "ثلاث كلمات مفتاحية باللغة العربية.",
+        },
       },
+      required: ["title", "category", "summary", "content", "source", "tags"],
     },
-  });
+  };
+
+  let response;
+  const candidateModels = hitRateLimit
+    ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]
+    : ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+
+  let lastModelErr: unknown = null;
+  for (const modelName of candidateModels) {
+    try {
+      response = await ai.models.generateContent({
+        model: modelName,
+        contents: prompt,
+        config: requestConfig,
+      });
+      lastModelErr = null;
+      break;
+    } catch (modelErr) {
+      lastModelErr = modelErr;
+      if (isQuotaOrRateLimitError(modelErr)) {
+        hitRateLimit = true;
+        continue;
+      }
+      throw modelErr;
+    }
+  }
+
+  if (!response) {
+    if (isQuotaOrRateLimitError(lastModelErr)) {
+      quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+      throw new GeminiQuotaError();
+    }
+    throw lastModelErr instanceof Error
+      ? lastModelErr
+      : new Error("تعذر توليد المقال الجديد.");
+  }
 
   const rawText = (response.text ?? "{}").trim();
   const parsed = JSON.parse(rawText);
@@ -723,7 +789,7 @@ ${groundedSourceTitle ? `المصدر المرجعي الأساسي: ${groundedS
       : ["أخبار_علمية", "ابتكار", "مستقبل"],
   };
 
-  newArticle.imageUrl = await generateUniqueArticleImage(newArticle, ai);
+  newArticle.imageUrl = await generateUniqueArticleImage(newArticle, ai, hitRateLimit);
 
   return newArticle;
 }
@@ -979,11 +1045,16 @@ function ensureDeterministicArticleSvg(
 
 async function generateUniqueArticleImage(
   article: Pick<Article, "id" | "title" | "summary" | "category">,
-  ai: GoogleGenAI
+  ai: GoogleGenAI,
+  skipAiSvg = false
 ): Promise<string> {
   fs.mkdirSync(ARTICLE_IMAGES_DIR, { recursive: true });
   const fileName = getSafeImageFilename(article.id);
   const fullPath = path.join(ARTICLE_IMAGES_DIR, fileName);
+
+  if (skipAiSvg || Date.now() < quotaCooldownUntil) {
+    return ensureDeterministicArticleSvg(article);
+  }
 
   try {
     const svgPrompt = `Create an original, museum-grade editorial scientific vector illustration in SVG format (viewBox="0 0 800 600") specifically illustrating this Arabic article:
@@ -1009,14 +1080,18 @@ Visual & Safety Rules (MANDATORY):
       return `/article-images/${fileName}`;
     }
   } catch (imgErr) {
-    console.warn("Editorial SVG generation fallback triggered:", imgErr);
+    if (isQuotaOrRateLimitError(imgErr)) {
+      console.log("Editorial SVG fallback used due to API rate limit.");
+    } else {
+      console.log("Editorial SVG fallback triggered:", summarizeError(imgErr));
+    }
   }
 
   return ensureDeterministicArticleSvg(article);
 }
 
 async function checkAndAutoGenerate() {
-  if (isGenerating) return;
+  if (isGenerating || Date.now() < quotaCooldownUntil) return;
 
   try {
     const db = loadDatabase();
@@ -1044,13 +1119,18 @@ async function checkAndAutoGenerate() {
           await sendEmailNotification(latestDb, newArt);
         }
       } catch (err) {
-        console.error("Background Scheduler generation failed:", err);
+        if (err instanceof GeminiQuotaError || isQuotaOrRateLimitError(err)) {
+          quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+          console.log("Background Scheduler paused for 15 minutes due to Gemini API quota limits.");
+        } else {
+          console.warn("Background Scheduler generation deferred:", summarizeError(err));
+        }
       } finally {
         isGenerating = false;
       }
     }
   } catch (error) {
-    console.error("Failed during 4-hour background check:", error);
+    console.error("Failed during 4-hour background check:", summarizeError(error));
   }
 }
 
@@ -1112,7 +1192,13 @@ app.post("/api/news/generate", async (req, res) => {
       notificationSettings: toClientNotificationSettings(db.notificationSettings),
     });
   } catch (error: any) {
-    console.error("Manual article generation failed:", error);
+    if (error instanceof GeminiQuotaError || isQuotaOrRateLimitError(error)) {
+      quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+      return res.status(429).json({
+        error: new GeminiQuotaError().message,
+      });
+    }
+    console.warn("Manual article generation failed:", summarizeError(error));
     res.status(500).json({
       error:
         error?.message ||
@@ -1199,7 +1285,12 @@ app.post("/api/news/tts", async (req, res) => {
 
     res.json({ audioBase64: base64Audio, mimeType: "audio/wav", cached: false });
   } catch (error: any) {
-    console.error("TTS generation failed:", error);
+    if (isQuotaOrRateLimitError(error)) {
+      return res.status(429).json({
+        error: new GeminiQuotaError().message,
+      });
+    }
+    console.warn("TTS generation failed:", summarizeError(error));
     res.status(500).json({
       error: error?.message || "تعذر تحويل المقال إلى صوت في الوقت الحالي.",
     });
