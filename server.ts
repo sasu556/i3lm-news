@@ -17,6 +17,24 @@ const DB_PATH = path.join(process.cwd(), "news-db.json");
 const ARTICLE_IMAGES_DIR = path.join(process.cwd(), "public", "article-images");
 fs.mkdirSync(ARTICLE_IMAGES_DIR, { recursive: true });
 app.use("/article-images", express.static(ARTICLE_IMAGES_DIR));
+app.get("/article-images/:filename", (req, res) => {
+  const safeName = path.basename(req.params.filename || "");
+  const idBase = safeName.replace(/\.svg$/i, "");
+  const db = loadDatabase();
+  const matched = db.articles.find(
+    (a) => getSafeImageFilename(a.id) === safeName || a.id === idBase
+  );
+  const svg = buildDeterministicEditorialSvg(
+    matched || {
+      id: idBase || "editorial",
+      title: "تقرير علمي وتقني",
+      summary: "نشرة إعلم التحريرية",
+      category: "تكنولوجيا",
+    }
+  );
+  res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  res.send(svg);
+});
 
 const INTERVAL_HOURS = 4;
 const FOUR_HOURS_MS = INTERVAL_HOURS * 60 * 60 * 1000;
@@ -1294,6 +1312,11 @@ if (process.env.NODE_ENV !== "production") {
   }).then((vite) => {
     app.use(vite.middlewares);
 
+    const devDistDir = path.join(process.cwd(), "dev-dist");
+    if (fs.existsSync(devDistDir)) {
+      app.use(express.static(devDistDir));
+    }
+
     app.get("*", (req, res, next) => {
       const htmlPath = path.join(process.cwd(), "index.html");
       fs.readFile(htmlPath, "utf-8", (err, html) => {
@@ -1309,6 +1332,7 @@ if (process.env.NODE_ENV !== "production") {
 
     app.listen(PORT, "0.0.0.0", () => {
       console.log(`Developer fullstack server running at http://localhost:${PORT}`);
+      vite.transformRequest("/dev-sw.js?dev-sw").catch(() => {});
     });
   });
 } else {
